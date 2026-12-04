@@ -30,6 +30,7 @@ jobs:
         id: build
         working-directory: model
         run: |
+          set -o pipefail
           python build_feed.py ${{ inputs.force && '--force' || '' }} | tee build.log
           if grep -q '^BUILD=1' build.log; then echo "built=true" >> "$GITHUB_OUTPUT"; else echo "built=false" >> "$GITHUB_OUTPUT"; fi
           rm build.log

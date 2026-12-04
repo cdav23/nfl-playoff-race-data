@@ -277,4 +277,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import softfail
+    softfail.run(main, keep=[STATE, HERE / "nfl-predictor" / "data"], marker=STATE / "source_down.json")
