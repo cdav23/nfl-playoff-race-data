@@ -193,6 +193,8 @@ def build():
         for side, other, home in ((g["home"], g["away"], True), (g["away"], g["home"], False)):
             ih = sw.get("if_home", {}).get(side)
             ia = sw.get("if_away", {}).get(side)
+            if ih is None or ia is None:
+                ih = ia = None
             out["teams"][ab[side]]["nx"] = {
                 "opp": ab[other], "home": home, "date": g["date"],
                 "pw": round(s["p_home"] if home else 100 - s["p_home"], 1),
