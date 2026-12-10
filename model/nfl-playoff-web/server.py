@@ -413,12 +413,32 @@ def merge_targets(x, per_target):
                 labels.append(E.TARGETS[weaker][0].lower())
                 used.add(weaker)
         sc = per_target[k]
+        # Drop cases that already clinch a stronger target listed above
+        # (e.g. a berth case that is just the division-title case) and
+        # point back to that box instead of repeating it.
+        stronger = [s for s in clinch_keys[:i] if s not in used]
+        kept, covered_by = [], []
+        for case in sc["cases"]:
+            hit = next((s for s in stronger if any(_case_implies(sc, case, per_target[s], sc2)
+                                                   for sc2 in per_target[s]["cases"])), None)
+            if hit is None:
+                kept.append(case)
+            elif hit not in covered_by:
+                covered_by.append(hit)
+        if covered_by and kept:
+            sc = {**sc, "cases": kept, "also_via": [E.TARGETS[s][0] for s in covered_by]}
         out.append({"team": x, "target": k, "is_clinch": True, "label": labels[0] + (
             " (and " + ", ".join(labels[1:]) + ")" if len(labels) > 1 else ""), **sc})
     if "eliminated" in per_target:
         out.append({"team": x, "target": "eliminated", "is_clinch": False,
                     "label": E.TARGETS["eliminated"][0], **per_target["eliminated"]})
     return out
+
+
+def _case_implies(sc_a, case_a, sc_b, case_b):
+    """True when every result set meeting case_a also meets case_b."""
+    a = {sc_a["games"][i]: set(c) for i, c in case_a.items()}
+    return all(sc_b["games"][j] in a and a[sc_b["games"][j]] <= set(c) for j, c in case_b.items())
 
 
 def _same_cases(a, b):
@@ -749,7 +769,7 @@ def render_scenario_col(title, items, data, empty):
                     f'{shown}%{"<sup>pre</sup>" if est else ""}</span>')
             extra = s["label"][len(label):]
             points = {t: 2 * r["w"] + r["t"] for t, r in data["rows"].items()}
-            cases = [render_case(case, s, by_id, teams, points) for case in s["cases"]]
+            cases = [render_case(case, s, by_id, teams, points, ties) for case, ties in merge_tie_cases(s["cases"])]
             if len(cases) == 1:
                 body = cases[0]
             else:
@@ -761,9 +781,40 @@ def render_scenario_col(title, items, data, empty):
     return f'<div class="scenario-col"><h3>{esc(title)}</h3>{"".join(blocks)}</div>'
 
 
-def render_case(case, s, by_id, teams, s_points=None):
+def merge_tie_cases(cases):
+    """Fold cases that share the same conditions and differ only in which one
+    game may also end in a tie ("A lose or tie, B lose, C lose" / "A lose,
+    B lose or tie, C lose" / ...) into one case: the strict conditions plus
+    "any one of those can be a tie instead". Returns [(case, tie_games)]."""
+    cases = [{i: frozenset(c) for i, c in case.items()} for case in cases]
+    groups = {}
+    for n, case in enumerate(cases):
+        for g, c in case.items():
+            if "T" in c and len(c) > 1:
+                core = frozenset({**case, g: c - {"T"}}.items())
+                groups.setdefault(core, {})[g] = n
+    used, merged_at = set(), {}
+    for core, members in sorted(groups.items(), key=lambda kv: -len(kv[1])):
+        if len(members) < 2 or used & set(members.values()):
+            continue
+        idxs = set(members.values())
+        core_case = dict(core)
+        idxs |= {n for n, c in enumerate(cases) if c == core_case}   # the all-strict case is inside the merge
+        used |= idxs
+        merged_at[min(idxs)] = (core_case, tuple(sorted(members)))
+    out = []
+    for n, case in enumerate(cases):
+        if n in merged_at:
+            out.append(merged_at[n])
+        elif n not in used:
+            out.append((case, ()))
+    return out
+
+
+def render_case(case, s, by_id, teams, s_points=None, tie_games=()):
     s_points = s_points or {}
     clauses = []
+    tie_clauses = []
     x = s["team"]
     for idx, cond in sorted(case.items(), key=lambda kv: (x not in (by_id[s["games"][kv[0]]]["home"], by_id[s["games"][kv[0]]]["away"]), kv[0])):
         g = by_id[s["games"][idx]]
@@ -796,9 +847,17 @@ def render_case(case, s, by_id, teams, s_points=None):
             text = f"{colored(subj, teams)} {verb} {'the ' if verb in ('beat', 'lose to') else ''}{colored(other, teams)}"
         if g["outcome"] is not None:
             met = g["outcome"] in cond
+            if idx in tie_games and g["outcome"] == "T":
+                # one tie in the group is allowed, a second one is not
+                ties = sum(by_id[s["games"][j]]["outcome"] == "T" for j in tie_games)
+                met = ties == 1
             cls = ("cond-met" if met else "cond-failed") if s["is_clinch"] else ("cond-met-elim" if met else "cond-failed-elim")
             text = f'<span class="cond {cls}">{text}</span>'
-        clauses.append(text)
+        (tie_clauses if idx in tie_games else clauses).append(text)
+    if tie_clauses:
+        n = len(tie_clauses)
+        which = "either one" if n == 2 else f"any one of those {n}"
+        clauses.append(", ".join(tie_clauses[:-1]) + " and " + tie_clauses[-1] + f" ({which} can be a tie instead)")
     return ", and<br>".join(clauses)
 
 
