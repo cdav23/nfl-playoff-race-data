@@ -168,8 +168,8 @@ def build():
         out["teams"][ab[t]] = {
             "conf": info["conf"], "div": info["div"], "nick": info["nick"].upper(),
             "rec": f"{w}-{l}" + (f"-{ti}" if ti else ""),
-            "mk": round(sim["make"][t], 1), "dv": round(sim["div"][t], 1), "one": round(sim["top"][t], 1),
-            "seeds": {k: round(p, 1) for k, p in sim["seeds"][t].items()},
+            "mk": round(sim["make"][t], 2), "dv": round(sim["div"][t], 2), "one": round(sim["top"][t], 2),
+            "seeds": {k: round(p, 2) for k, p in sim["seeds"][t].items()},
             "pos": v["pos"].get(t), "cr": v["conf_rank"].get(t), "marks": pw["rows"][t]["marks"]}
 
     # division still winnable: proven from win totals, or from the exact table when it was used
@@ -186,8 +186,8 @@ def build():
         g = s["game"]
         out["games"].append({
             "id": g["id"], "home": ab[g["home"]], "away": ab[g["away"]], "date": g["date"],
-            "p_home": round(s["p_home"], 1), "lev": round(s["leverage"], 2), "rare": s["rare"],
-            "moves": [{"t": ab[x[0]], "now": round(x[2], 1), "if_h": round(x[3], 1), "if_a": round(x[4], 1), "solid": x[5]}
+            "p_home": round(s["p_home"], 2), "lev": round(s["leverage"], 2), "rare": s["rare"],
+            "moves": [{"t": ab[x[0]], "now": round(x[2], 2), "if_h": round(x[3], 2), "if_a": round(x[4], 2), "solid": x[5]}
                       for x in s["deltas"][:6]]})
         sw = sim["swing"].get(g["id"]) or {}
         for side, other, home in ((g["home"], g["away"], True), (g["away"], g["home"], False)):
@@ -197,9 +197,9 @@ def build():
                 ih = ia = None
             out["teams"][ab[side]]["nx"] = {
                 "opp": ab[other], "home": home, "date": g["date"],
-                "pw": round(s["p_home"] if home else 100 - s["p_home"], 1),
-                "if_w": None if ih is None else round(ih if home else ia, 1),
-                "if_l": None if ih is None else round(ia if home else ih, 1)}
+                "pw": round(s["p_home"] if home else 100 - s["p_home"], 2),
+                "if_w": None if ih is None else round(ih if home else ia, 2),
+                "if_l": None if ih is None else round(ia if home else ih, 2)}
     for t in teams:
         if "nx" not in out["teams"][ab[t]]:
             up = sorted((g for g in v["games"] if g["outcome"] is None and t in (g["home"], g["away"])), key=lambda g: g["date"])
@@ -217,7 +217,7 @@ def build():
             if t in kick[g["id"]]["make"]:
                 before[t] = kick[g["id"]]["make"][t]
     for t in teams:
-        out["teams"][ab[t]]["pm"] = round(before[t], 1) if t in before else None
+        out["teams"][ab[t]]["pm"] = round(before[t], 2) if t in before else None
 
     # the week's scenarios, held all week and checked off as games finish
     by_id = {g["id"]: g for g in pw["games"]}
@@ -253,7 +253,7 @@ def build():
         segs, n_ways = segments(ways) if ways else ([], 0)
         out["clinch"].append({
             "team": x, "target": s["target"], "label": s["label"],
-            "chance": 100.0 if done else round(100 * s["chance"], 1),
+            "chance": 100.0 if done else round(100 * s["chance"], 2),
             "status": "done" if done else ("failed" if s["chance"] <= 1e-9 else "live"),
             "ways": ways, "short": "".join(t for t, _ in segs), "n_ways": n_ways,
             "segs": [[t, part_state(x, p) if p else ""] for t, p in segs]})
