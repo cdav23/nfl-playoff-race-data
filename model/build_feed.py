@@ -12,6 +12,7 @@ The week's scenarios and each game's pre-kickoff odds are kept in state/
 between runs, because every run starts fresh.
 """
 
+import hashlib
 import importlib.util
 import json
 import sys
@@ -51,6 +52,24 @@ def fetch(url):
 
 # ---------- should this run build? ----------
 
+def input_key():
+    """Fingerprint of the ratings inputs that change between games (FPI, Sagarin,
+    this week's spreads), the same ones the web app rebuilds on. None if a source
+    is down, so an outage never forces a build without it."""
+    try:
+        NP = load("np_gate", "nfl-predictor", "server.py")
+        D, NE = NP.D, NP.NE
+        season, _stype, week = NE.fetch_current_week()
+        teams = D.fetch_teams()
+        sag, sag_home, _ = D.fetch_sagarin(teams)
+        data = {"fpi": D.fetch_fpi(season), "sagarin": sag, "sag_home": sag_home,
+                "spreads": sorted((str(g["id"]), g.get("spread")) for g in D.fetch_week(season, week))}
+    except Exception as e:
+        print("input check skipped:", e)
+        return None
+    return hashlib.sha1(json.dumps(data, sort_keys=True, default=str).encode()).hexdigest()
+
+
 def gate(force):
     """(build?, reason, gate state to save)."""
     sb = fetch(SCOREBOARD)
@@ -66,6 +85,8 @@ def gate(force):
         return True, "forced", new
     if stype != 2:
         return False, f"not regular season (season type {stype})", new
+    key = input_key()
+    new["inputs"] = key or saved.get("inputs")
     if any(s == "in" for s in states.values()):
         return True, "game live", new
     old = saved.get("states", {})
@@ -74,6 +95,8 @@ def gate(force):
         return True, f"{len(changed)} game(s) changed state", new
     if saved.get("last_full") != today and time.localtime().tm_hour >= MORNING_HOUR:
         return True, "morning build", new
+    if key and saved.get("inputs") and key != saved["inputs"]:
+        return True, "ratings or spreads changed", new
     return False, "nothing new", new
 
 
