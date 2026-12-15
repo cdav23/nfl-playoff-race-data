@@ -26,7 +26,7 @@ NE = D.NE
 PORT = 8942
 LIVE_POLL = 60            # current week's scores
 FULL_POLL = 30 * 60       # whole schedule and FPI
-SAGARIN_POLL = 6 * 3600
+SAGARIN_POLL = 30 * 60    # Sagarin feeds the ratings: as often as the feed rebuilds
 SIMS = 10000
 PAGE_REFRESH = 60
 # Below a 5% upset chance the "if the underdog wins" seasons are too few
@@ -90,6 +90,10 @@ def record_kickoffs(games, make):
         if g["state"] != "pre" and gid not in kick and gid in _pregame["pending"]:
             kick[gid] = {"saved": datetime.now().strftime("%Y-%m-%dT%H:%M"),
                          "make": {t: round(p, 1) for t, p in _pregame["make"].items() if p >= 0.05}}
+            if gid in _pregame.get("swing", {}):
+                kick[gid]["swing"] = _pregame["swing"][gid]
+            if gid in _pregame.get("div", {}):
+                kick[gid]["div"] = _pregame["div"][gid]
             changed = True
     if changed:
         KICKOFF_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -157,6 +161,67 @@ def game_swing(sim, gid, p, teams):
     return sorted(deltas, key=lambda x: (not x[5], -abs(x[1]))), swing * 4.0 * p * (1.0 - p), False
 
 
+# ---------- movement baselines ----------
+# Odds before an earlier cut-off, from the same ratings with every game from
+# the cut-off on treated as unplayed. Kept in data/baselines.json so a restart
+# shows the same arrows; recomputed when the cut-off moves.
+BASE_FILE = ROOT / "data" / "baselines.json"
+BASE_VERSION = 1
+
+
+def unplayed(g):
+    x = dict(g)
+    x.update(outcome=None, completed=False, live=False, state="pre", home_score=0, away_score=0)
+    return x
+
+
+def baseline_make(key, make_fn):
+    """{team: playoff chance} for a baseline key, computed once per key."""
+    store = load_json(BASE_FILE, {})
+    kind = key.split("|")[0]
+    hit = store.get(kind)
+    if hit and hit.get("key") == key:
+        return hit["make"]
+    make = make_fn()
+    store[kind] = {"key": key, "make": make}
+    BASE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    BASE_FILE.write_text(json.dumps(store), encoding="utf-8")
+    return make
+
+
+def move_cell(v, t, kind):
+    """Change in the playoff chance (percentage points) since a baseline:
+    colored arrow for the recent one, small gray for the season."""
+    base = (v.get("base") or {}).get(kind)
+    if not base:
+        return ""
+    d = v["sim"]["make"].get(t, 0.0) - base.get(t, 0.0)
+    if abs(d) < 0.5:
+        return '<span class="zero">&ndash;</span>'
+    arrow, n = ("&#9650;", d) if d > 0 else ("&#9660;", -d)
+    if kind == "season":
+        return f'<span class="szn">{arrow}{n:.0f}</span>'
+    return f'<span class="mv {"up" if d > 0 else "down"}">{arrow}{n:.0f}</span>'
+
+
+
+def baselines(src, r, home):
+    """Before this week's games (last week's, until this week's first game
+    is played) and before the season."""
+    games, week = src["games"], src["week"]
+    started = any(g["completed"] or g["state"] == "in" for g in games if g["week"] == week)
+    cut = week if started else week - 1
+
+    def make_before(w):
+        gs = [unplayed(g) if g["week"] >= w else g for g in games]
+        return S.Season(src["teams"], gs, r, home).run(SIMS)["make"]
+    out = {"cut": cut}
+    if cut >= 2:
+        out["week"] = baseline_make(f"week|{src['season']}|{cut}|v{BASE_VERSION}", lambda: make_before(cut))
+    out["season"] = baseline_make(f"season|{src['season']}|v{BASE_VERSION}", lambda: make_before(1))
+    return out
+
+
 def build_view(src):
     teams, games, week = src["teams"], src["games"], src["week"]
     r, home, parts = S.blend_ratings(games, teams, src["sagarin"], src["sag_home"], src["fpi"])
@@ -173,6 +238,18 @@ def build_view(src):
         p = season.p[g["id"]]
         deltas, leverage, rare = game_swing(sim, g["id"], p, teams)
         swings.append({"game": g, "p_home": p * 100.0, "rare": rare, "leverage": leverage, "deltas": deltas})
+    # Each upcoming game's own swings, frozen at the start so a final can show
+    # this game's effect alone.
+    _pregame["swing"] = {str(s["game"]["id"]): [[t, round(ih, 1), round(ia, 1), bool(ok)] for t, _d, _n, ih, ia, ok in s["deltas"]]
+                         for s in swings if s["deltas"] and not s["game"].get("live")}
+    _pregame["div"] = {}
+    for sg in swings:
+        sw = sim["swing"].get(sg["game"]["id"])
+        if sg["rare"] or sg["game"].get("live") or not sw or not sw["n_home"] or not sw["n_away"]:
+            continue
+        dm = _moves(sw, sim["div"], teams, "div_if_home", "div_if_away")
+        if dm:
+            _pregame["div"][str(sg["game"]["id"])] = [[t, round(n, 1), round(ih, 1), round(ia, 1), bool(ok)] for t, _d, n, ih, ia, ok in dm]
     power = sorted(teams, key=lambda t: -r[t])
     return {
         "teams": teams, "games": games, "week": week, "season": src["season"], "fpi": src["fpi"],
@@ -185,6 +262,7 @@ def build_view(src):
         "conf_rec": {t: recs.wlt(t, lambda o, t=t: recs.same_conf(t, o)) for t in teams},
         "pct": {t: recs.pct(t) for t in teams}, "pf_pa": {t: recs.pf_pa(t) or (0, 0) for t in teams},
         "streak": {t: streak(games, t) for t in teams},
+        "base": baselines(src, r, home), "p": dict(season.p),
     }
 
 
@@ -221,7 +299,9 @@ def poll_loop():
             # Rerun the simulations only when something they read changed.
             key = fingerprint(src)
             if key != last_key:
-                state.store(view=build_view(src))
+                view = build_view(src)
+                state.store(view=view)
+                log_picks(pick_rows(view), PICKS_FILE)
                 last_key = key
             else:
                 state.store()
@@ -261,7 +341,9 @@ def pct(x, digits=0):
         return "&gt;99%"
     if 0 < x < 0.5:
         return "&lt;1%"
-    return f"{x:.{digits}f}%"
+    # halves round up, as the GDN apps do (Python's format rounds them to even)
+    q = 10 ** digits
+    return f"{math.floor(round(x * q, 6) + 0.5) / q:.{digits}f}%"
 
 
 def heat(x):
@@ -376,6 +458,8 @@ def render_standings(v, mode="today"):
 
 def render_odds(v):
     sim = v["sim"]
+    cut = (v.get("base") or {}).get("cut", 0)
+    wk = f"Week {cut}&rsquo;s" if cut else "this week&rsquo;s"
     fpi = v["fpi"]
     out = []
     for conf in NE.CONFERENCES:
@@ -387,7 +471,7 @@ def render_odds(v):
             rows.append(f"""<tr class="{'in-field' if t in v['pos'] else ''}">
   <td class="team">{logo(v, t)}{pos_tag(v, t)}<span class="nm">{esc(nick(v, t))}</span><span class="cf">{esc(v['teams'][t]['div'].split()[1])}</span></td>
   <td>{rec(v, t)}</td><td class="num">{sim['avg_wins'][t]:.1f}</td>
-  <td class="num" {heat(sim['make'][t])}>{pct(sim['make'][t])}</td>
+  <td class="num" {heat(sim['make'][t])}>{pct(sim['make'][t])}</td><td class="chg">{move_cell(v, t, "week")}</td><td class="chg">{move_cell(v, t, "season")}</td>
   <td class="num" {heat(sim['div'][t])}>{pct(sim['div'][t])}</td>
   <td class="num" {heat(sim['top'][t])}>{pct(sim['top'][t])}</td>
   <td>{seed_strip(v, t)}</td>
@@ -396,10 +480,10 @@ def render_odds(v):
   <td class="num espn">{pct(f.get('playoff_pct'))}</td>
 </tr>""")
         out.append(f"""<h3 class="conf-h">{conf}</h3>
-<table class="odds"><thead><tr><th class="l">Team</th><th>Rec</th><th>Proj W</th><th>Playoffs</th><th>Division</th><th>#1 Seed</th><th>Seeds 1&ndash;7</th><th>Conf Title</th><th>Super Bowl</th><th>ESPN</th></tr></thead>
+<table class="odds"><thead><tr><th class="l">Team</th><th>Rec</th><th>Proj W</th><th>Playoffs</th><th title="Change in the playoff chance since before {wk} games (percentage points)">Wk</th><th title="Change since before the season (percentage points)">Szn</th><th>Division</th><th>#1 Seed</th><th>Seeds 1&ndash;7</th><th>Conf Title</th><th>Super Bowl</th><th>ESPN</th></tr></thead>
 <tbody>{''.join(rows)}</tbody></table>""")
     return f"""<div class="title-row"><h2>Playoff odds</h2></div>
-<p class="note">From {sim['n']:,} simulations of the rest of the season and the playoffs, with the NFL's real tiebreakers. The #1 seed is the only bye. Shaded rows hold a playoff spot today (E1/N1/S1/W1 = division leaders, WC = wild cards). Seeds 1&ndash;7: darker = likelier (hover for the chance). ESPN = ESPN FPI's own playoff chance, for comparison.</p>
+<p class="note">Wk = change in the playoff chance since before {wk} games; Szn = since before the season (same ratings, later games treated as unplayed). From {sim['n']:,} simulations of the rest of the season and the playoffs, with the NFL's real tiebreakers. The #1 seed is the only bye. Shaded rows hold a playoff spot today (E1/N1/S1/W1 = division leaders, WC = wild cards). Seeds 1&ndash;7: darker = likelier (hover for the chance). ESPN = ESPN FPI's own playoff chance, for comparison.</p>
 <div class="two">{''.join(out)}</div>"""
 
 
@@ -421,14 +505,17 @@ def importance_badge(leverage, rank):
     return f'<span class="imp {cls}" title="{name} &middot; importance {score}/100 &middot; #{rank} this week">{score}</span>'
 
 
-def render_week(v):
+def render_week(v, sort="importance"):
+    by_time = sort == "time"
     cards, lopsided = [], []
     ranked = sorted((s for s in v["swings"] if not (s["rare"] and s["game"]["state"] != "in")), key=lambda s: -s["leverage"])
     rank = {id(s): i + 1 for i, s in enumerate(ranked)}
-    for s in sorted(v["swings"], key=lambda s: s["game"]["date"]):
+    order_key = (lambda s: (s["game"]["date"], -s["leverage"])) if by_time else \
+        (lambda s: (s["game"]["state"] != "in", -s["leverage"], s["game"]["date"]))
+    for s in sorted(v["swings"], key=order_key):
         g = s["game"]
         live = g["state"] == "in"
-        if s["rare"] and not live:
+        if s["rare"] and not live and not by_time:
             lopsided.append(s)
             continue
         h, a = g["home"], g["away"]
@@ -450,16 +537,64 @@ def render_week(v):
         elif kick is not None and deltas:
             deltas = '<div class="khead">playoff chance: kickoff &rarr; now</div>' + deltas
         score = f'{g["away_score"]}&ndash;{g["home_score"]}' if live else ""
-        cards.append(f"""<div class="gcard{' live-card' if live else ''}">
+        cards.append(f"""<div class="gcard{' live-card' if live else ''}" data-teams="{search_keys(v, h, a)}">
   <div class="gtop">{importance_badge(s["leverage"], rank[id(s)])}{status}{div_tag(v, g)}<span class="tv">{esc(g.get('tv') or '')}</span><span class="spread">{esc(line_text(v, g))}</span></div>
   <div class="gteams"><span>{team_cell(v, a)}</span><span class="score">{score}</span><span class="home">{team_cell(v, h, False)}</span></div>
   <div class="wpbar"><div style="flex:{100 - ph:.1f};background:{ac}"></div><div style="flex:{ph:.1f};background:{hc}"></div></div>
   <div class="wplab"><span>{100 - ph:.0f}%</span><span>win chance{' &middot; ' + esc(g['venue']) if g.get('neutral') else ''}</span><span>{ph:.0f}%</span></div>
   <div class="deltas">{deltas or '<div class="quiet">No team&rsquo;s playoff odds move even half a point either way.</div>'}</div>
 </div>""")
-    return f"""<div class="title-row"><h2>Week {v['week']}: games that move the playoff picture</h2></div>
-<p class="note">Games in kickoff order; live games are outlined in green; finished games move to the bottom. The badge is each game's importance, 1&ndash;100: how far the result moves teams' playoff chances, weighted by how uncertain the game is, with division-title swings counted at half weight. The score is the share of 2025's games this one out-ranks, so 90 = more important than 90% of last season's games. {IMPORTANCE_LEGEND} Each line shows a team's playoff chance now, and what it becomes with each result (green = the result that team should root for). Faded lines could be random noise in the simulations. Tags before names are today's playoff spots: E1/N1/S1/W1 = division leaders, WC1&ndash;3 = wild cards. Records: overall, division.</p>
-<div class="ggrid">{''.join(cards) or '<p class="note">No games left this week.</p>'}</div>{render_finals(v)}{render_lopsided(v, lopsided)}"""
+    order_note = ("Games in kickoff order; live games are outlined in green." if by_time else
+                  "Games in order of importance; once games kick off, the live ones move to the top (still by importance) and are outlined in green.")
+    return f"""<div class="title-row"><h2>Week {v['week']}: games that move the playoff picture</h2>{search_box("/week", sort)}</div>
+<div id="tsearch-none" class="note tsnone" hidden></div>
+<p class="note">{order_note} The badge is each game's importance, 1&ndash;100: how far the result moves teams' playoff chances, weighted by how uncertain the game is, with division-title swings counted at half weight. The score is the share of 2025's games this one out-ranks, so 90 = more important than 90% of last season's games. {IMPORTANCE_LEGEND} Each line shows a team's playoff chance now, and what it becomes with each result (green = the result that team should root for). Faded lines could be random noise in the simulations. Tags before names are today's playoff spots: E1/N1/S1/W1 = division leaders, WC1&ndash;3 = wild cards. Records: overall, division.</p>
+<div class="ggrid">{''.join(cards) or '<p class="note">No games left this week.</p>'}</div>{render_finals(v)}{render_lopsided(v, lopsided)}
+{SEARCH_SCRIPT % ("nflWeekSearch", "this week")}"""
+
+
+def search_keys(v, *ids):
+    """Lower-case names a team search matches (nickname, full name, abbreviation)."""
+    out = []
+    for t in ids:
+        i = v["teams"].get(t) or {}
+        out += [i.get("nick", ""), i.get("name", ""), i.get("abbr", "")]
+    return esc(" | ".join(s.lower() for s in out if s))
+
+
+SORT_LABELS = (("importance", "Importance"), ("time", "Start Time"))
+
+
+def search_box(path, sort):
+    """Team search plus the Importance / Start Time switch for a games page."""
+    toggle = '<div class="seg">' + "".join(
+        f'<a href="{path}?sort={k}" class="{"on" if sort == k else ""}">{lab}</a>' for k, lab in SORT_LABELS) + "</div>"
+    return ('<div class="tsearch"><input id="tsearch" type="search" placeholder="Find a team&rsquo;s game&hellip;" autocomplete="off">'
+            '<span id="tsearch-msg" class="tsmsg"></span></div>' + toggle)
+
+
+SEARCH_SCRIPT = """<script>
+(function() {
+  var box = document.getElementById('tsearch'), msg = document.getElementById('tsearch-msg'),
+      none = document.getElementById('tsearch-none'), KEY = '%s';
+  function esc(s) { return s.replace(/&/g, '&amp;').replace(/</g, '&lt;'); }
+  function run() {
+    var q = box.value.trim().toLowerCase(), shown = 0;
+    try { sessionStorage.setItem(KEY, box.value); } catch (e) {}
+    document.querySelectorAll('[data-teams]').forEach(function(el) {
+      var hit = !q || el.getAttribute('data-teams').indexOf(q) >= 0;
+      el.style.display = hit ? '' : 'none';
+      el.classList.toggle('found', !!q && hit);
+      if (hit) shown++;
+    });
+    msg.textContent = q ? (shown ? shown + (shown === 1 ? ' game' : ' games') : '') : '';
+    none.hidden = !(q && !shown);
+    if (q && !shown) none.innerHTML = 'No game for &ldquo;' + esc(box.value) + '&rdquo; %s.';
+  }
+  try { box.value = sessionStorage.getItem(KEY) || ''; } catch (e) {}
+  box.addEventListener('input', run); run();
+})();
+</script>"""
 
 
 def render_finals(v):
@@ -471,16 +606,37 @@ def render_finals(v):
         kick = (v["kickoff"].get(str(g["id"])) or {}).get("make")
         a, h = g["away"], g["home"]
         rows = ""
+        snap = v["kickoff"].get(str(g["id"])) or {}
         if kick is not None:
-            moved = sorted(((t, kick.get(t, 0.0), make.get(t, 0.0)) for t in set(kick) | {h, a}), key=lambda x: -abs(x[2] - x[1]))
+            if snap.get("swing") and g["home_score"] != g["away_score"]:
+                home_won = g["home_score"] > g["away_score"]
+                moved = [(t, kick.get(t, 0.0), ih if home_won else ia, make.get(t, 0.0), ok) for t, ih, ia, ok in snap["swing"]]
+            else:
+                moved = [(t, kick.get(t, 0.0), make.get(t, 0.0), make.get(t, 0.0), True) for t in (h, a)]
+            moved.sort(key=lambda x: (not x[4], -abs(x[2] - x[1])))
             rows = "".join(
-                f'<div class="fmove">{logo(v, t, 16)}<span class="nm">{pos_tag(v, t)}{esc(nick(v, t))}</span>'
-                f'<span class="kick">{pct(k)}</span><span class="arr">&rarr;</span><span class="now">{pct(n)}</span>'
-                f'<span class="{"up" if n > k else "down"}">{"+" if n > k else "&minus;"}{abs(n - k):.0f}</span></div>'
-                for t, k, n in moved[:6] if abs(n - k) >= 0.5) or '<div class="quiet">No team&rsquo;s playoff odds moved a point since kickoff.</div>'
+                f'<div class="fmove{"" if ok else " noise"}">{logo(v, t, 16)}<span class="nm">{pos_tag(v, t)}{esc(nick(v, t))}</span>'
+                f'<span class="kick">{pct(k)}</span><span class="arr">&rarr;</span><span class="now">{pct(r)}</span>'
+                f'<span class="{"up" if r > k else "down"}">{"+" if r > k else "&minus;"}{abs(r - k):.0f}</span>'
+                + (f'<span class="kick" title="playoff chance now, after every result since">now {pct(n)}</span>' if snap.get("swing") and abs(n - r) >= 1 else "")
+                + '</div>'
+                for t, k, r, n, ok in [m for m in moved if abs(m[2] - m[1]) >= 1.0][:6]) or '<div class="quiet">This result didn&rsquo;t move anyone&rsquo;s playoff odds a point.</div>'
         else:
             rows = (f'<div class="quiet">Playoff chance now: {esc(nick(v, a))} {pct(make[a])}, {esc(nick(v, h))} {pct(make[h])} '
                     f'(no kickoff numbers &ndash; the predictor wasn&rsquo;t running before this game).</div>')
+        if snap.get("div") and kick is not None and g["home_score"] != g["away_score"]:
+            home_won, xnow = g["home_score"] > g["away_score"], v["sim"].get("div", {})
+            xm = sorted(((t, k, ih if home_won else ia, xnow.get(t, 0.0), ok) for t, k, ih, ia, ok in snap["div"]),
+                        key=lambda x: (not x[4], -abs(x[2] - x[1])))
+            xrows = "".join(
+                f'<div class="fmove{"" if ok else " noise"}">{logo(v, t, 16)}<span class="nm">{pos_tag(v, t)}{esc(nick(v, t))}</span>'
+                f'<span class="kick">{pct(k)}</span><span class="arr">&rarr;</span><span class="now">{pct(r)}</span>'
+                f'<span class="{"up" if r > k else "down"}">{"+" if r > k else "&minus;"}{abs(r - k):.0f}</span>'
+                + (f'<span class="kick" title="chance now, after every result since">now {pct(n)}</span>' if abs(n - r) >= 1 else "")
+                + '</div>'
+                for t, k, r, n, ok in [m for m in xm if abs(m[2] - m[1]) >= 1.0][:6])
+            if xrows:
+                rows += '<div class="khead">division title chance</div>' + xrows
         cards.append(f"""<div class="gcard">
   <div class="gtop"><span>Final{'/OT' if 'OT' in (g.get('status_detail') or '') else ''}</span>{div_tag(v, g)}<span class="tv">{esc(g.get('tv') or '')}</span></div>
   <div class="gteams"><span>{team_cell(v, a)}</span><span class="score">{g["away_score"]}&ndash;{g["home_score"]}</span><span class="home">{team_cell(v, h, False)}</span></div>
@@ -488,8 +644,8 @@ def render_finals(v):
 </div>""")
     if not cards:
         return ""
-    return f"""<h3 class="lop-h">Final: playoff odds since kickoff</h3>
-<p class="note">Each team's playoff chance when the game kicked off, and now. The change also counts every other result since then, not just this game.</p>
+    return f"""<h3 class="lop-h">Final: what each result did</h3>
+<p class="note">Each team&rsquo;s playoff chance at kickoff &rarr; with this result, from the simulations run just before the game: this game&rsquo;s own effect only; up to six teams it moved 1 point or more. &ldquo;now&rdquo; (when different) also counts every other result since. Division lines: the same for each team&rsquo;s chance of winning its division. Faded = small enough to be simulation noise. Games whose pregame numbers weren&rsquo;t saved (and ties) show just the two teams&rsquo; change since kickoff.</p>
 <div class="ggrid">{''.join(cards)}</div>"""
 
 
@@ -553,6 +709,287 @@ def render_bracket(v):
 <p class="note">Each division's likeliest winner (ordered by chance at the #1 seed, then projected wins), then the three likeliest wild cards. The percentage is the chance of that exact seed. The bracket is re-seeded after the Wild Card round: the #1 seed hosts the lowest seed left. Division winners keep seeds 1&ndash;4 whatever their record.</p>
 <div class="bracket">{''.join(cols)}</div>"""
 
+START_KEY = "date"
+WATCH_KEY = "week_games"
+WATCH_WORD = "this-week"
+MY_TEAM_KEY = "nflMyTeam"
+ROOT_NOTE = ("This week&rsquo;s games, ranked by how much they move this team&rsquo;s playoff and division chances "
+             "(its own game first), weighted by how uncertain each game is.")
+
+
+def is_live(g):
+    return g["state"] == "in"
+
+
+def status_label(g):
+    return g.get("status_detail") or "Live"
+
+
+def result_letter(g, t, mine, theirs):
+    return "W" if mine > theirs else ("L" if mine < theirs else "T")
+
+
+def my_record(v, t):
+    return f'{full_rec(v, t)} &middot; {esc(v["teams"][t]["div"])}'
+
+
+def my_tiles(v, t):
+    sim, base = v["sim"], (v.get("base") or {}).get("week") or {}
+    d = sim["make"].get(t, 0.0) - base.get(t, sim["make"].get(t, 0.0))
+    return [("Playoffs", pct(sim["make"][t])), ("Since last wk", (f'{"+" if d >= 0 else "&minus;"}{abs(d):.0f}' if abs(d) >= 0.5 else "&ndash;")),
+            ("Division", pct(sim["div"][t])), ("#1 seed", pct(sim["top"][t])), ("Proj wins", f'{sim["avg_wins"][t]:.1f}'),
+            ("Super Bowl", pct(sim["sb"][t])), ("Power #", str(v["power_rank"].get(t, "&ndash;")))]
+
+
+# ---------- My Team ----------
+MY_TEAM_ROWS = 10
+
+
+def team_games(v, t):
+    return [g for g in v["games"] if t in (g["home"], g["away"])]
+
+
+def when_text(g):
+    """'Sun 12/7, 1:00 PM' in local time."""
+    try:
+        dt = datetime.fromisoformat((g.get(START_KEY) or "").replace("Z", "+00:00")).astimezone()
+        day = dt.strftime("%a %m/%d").replace(" 0", " ").replace("/0", "/")
+        if dt.hour == 0 and dt.minute == 0:
+            return f"{day}, time TBD"
+        return f'{day}, {dt.strftime("%I:%M %p").lstrip("0")}'
+    except Exception:
+        return ""
+
+
+def win_chance(v, g, t):
+    p = v["p"].get(g["id"])
+    if p is None:
+        return None
+    return 100.0 * (p if t == g["home"] else 1.0 - p)
+
+
+def root_rows(v, team):
+    """Watched games ranked by how much they move this team's playoff and
+    division chances: [(own, solid, weight, game, (now, if home, if away) x2, root home)]."""
+    sim, out = v["sim"], []
+    for g in v[WATCH_KEY]:
+        if g["completed"]:
+            continue
+        sw = sim["swing"].get(g["id"])
+        if not sw or not sw["n_home"] or not sw["n_away"]:
+            continue
+        own = team in (g["home"], g["away"])
+        nh, na = sw["n_home"], sw["n_away"]
+
+        def move(a, b, now):
+            ih, ia = sw[a].get(team, 0.0), sw[b].get(team, 0.0)
+            ph, pa = ih / 100.0, ia / 100.0
+            se = 100.0 * ((ph * (1 - ph) / nh + pa * (1 - pa) / na) ** 0.5)
+            return now.get(team, 0.0), ih, ia, abs(ih - ia) >= 2.0 * max(se, 0.25)
+        mk = move("if_home", "if_away", sim["make"])
+        dv = move("div_if_home", "div_if_away", sim["div"])
+        dm, dd = mk[1] - mk[2], dv[1] - dv[2]
+        if not own and not ((abs(dm) >= MIN_SWING and mk[3]) or (abs(dd) >= MIN_SWING and dv[3])):
+            continue
+        p = v["p"].get(g["id"], 0.5)
+        weight = (abs(dm) + DIV_WEIGHT * abs(dd)) * 4.0 * p * (1.0 - p)
+        root_home = (team == g["home"]) if own else (dm > 0 if abs(dm) >= MIN_SWING else dd >= 0)
+        out.append((own, mk[3] or dv[3] or own, weight, g, mk, dv, root_home))
+    out.sort(key=lambda r: (not r[0], not r[1], -r[2]))
+    return out[:MY_TEAM_ROWS]
+
+
+def render_myteam(v, team=None):
+    """My Team: pick a team (remembered in the browser), see its odds, its next
+    game, which games to root for, and the rest of its schedule."""
+    teams = sorted(v["teams"], key=lambda t: v["teams"][t]["name"].lower())
+    if team not in v["teams"]:
+        team = None
+    opts = '<option value="">Pick a team&hellip;</option>' + "".join(
+        f'<option value="{esc(t)}"{" selected" if t == team else ""}>{esc(v["teams"][t]["name"])}</option>' for t in teams)
+    script = """<script>
+(function() {
+  var KEY = '%s', sel = document.getElementById('myteam'), cur = %s;
+  sel.addEventListener('change', function() {
+    if (!sel.value) return;
+    try { localStorage.setItem(KEY, sel.value); } catch (e) {}
+    location.href = '/myteam?team=' + encodeURIComponent(sel.value);
+  });
+  if (cur) { try { localStorage.setItem(KEY, cur); } catch (e) {} }
+  else { var s = null; try { s = localStorage.getItem(KEY); } catch (e) {}
+         if (s) location.replace('/myteam?team=' + encodeURIComponent(s)); }
+})();
+</script>""" % (MY_TEAM_KEY, json.dumps(team or ""))
+    head = f'<div class="title-row"><h2>My Team</h2><select id="myteam" class="mtsel">{opts}</select></div>'
+    if not team:
+        return head + ('<p class="note">Pick your team: this page then shows its chances, its next game, which games '
+                       'to root for, and the rest of its schedule. Your pick is remembered in this browser.</p>') + script
+    sim, info = v["sim"], v["teams"][team]
+    tiles = "".join(f'<div class="mttile"><div class="mtv">{val}</div><div class="mtl">{lab}</div></div>'
+                    for lab, val in my_tiles(v, team))
+    card = f"""<div class="mthead">{logo(v, team, 44)}<div><div class="mtname">{esc(info['name'])}</div>
+<div class="trec">{my_record(v, team)}</div></div></div>
+<div class="mttiles">{tiles}</div>"""
+
+    left = [g for g in team_games(v, team) if not g["completed"]]
+    if left:
+        g = left[0]
+        opp = g["away"] if team == g["home"] else g["home"]
+        live = is_live(g)
+        wc = win_chance(v, g, team)
+        score = f' &middot; {g["away_score"]}&ndash;{g["home_score"]}' if live else ""
+        status = f'<span class="live"><span class="blip"></span>{esc(status_label(g))}</span>' if live else esc(when_text(g))
+        game_html = (f'<div class="mtgame">{"Now" if live else "Next"}: {status}{score} &middot; {"vs" if team == g["home"] else "at"} '
+                     f'{logo(v, opp, 18)}{esc(nick(v, opp))}{f" &middot; <b>{wc:.0f}%</b> to win" if wc is not None else ""}'
+                     f'{" &middot; " + esc(g.get("tv")) if g.get("tv") else ""}</div>')
+    else:
+        game_html = '<div class="mtgame">Regular season over.</div>'
+
+    lines = []
+    for own, solid, weight, g, mk, dv, root_home in root_rows(v, team):
+        h, a = g["home"], g["away"]
+        rt = h if root_home else a
+        ab = lambda t: esc(v["teams"][t]["abbr"])
+
+        def outcome(m, label):
+            now, ih, ia, _ = m
+            if abs(ih - ia) < MIN_SWING:
+                return f'<span class="mto quiet">{label}: no real change ({pct(now)})</span>'
+            return (f'<span class="mto">{label} {pct(now)} &rarr; <span class="{"up" if ia > ih else "down"}">{pct(ia)}</span> if {ab(a)} / '
+                    f'<span class="{"up" if ih >= ia else "down"}">{pct(ih)}</span> if {ab(h)}</span>')
+        live = is_live(g)
+        status = f'<span class="live"><span class="blip"></span>{esc(status_label(g))}</span>' if live else esc(when_text(g))
+        cls = "mtrow" + (" own" if own else "") + ("" if solid else " noise") + (" live-row" if live else "")
+        lines.append(f"""<div class="{cls}">
+  <div class="mtm">{status} &middot; {logo(v, a, 16)}{esc(nick(v, a))} at {logo(v, h, 16)}{esc(nick(v, h))}</div>
+  <div class="mtroot">Root for {logo(v, rt, 16)}<b>{ab(rt)}</b></div>
+  <div class="mtouts">{outcome(mk, 'Playoffs')}{outcome(dv, 'Division')}</div>
+</div>""")
+    make = sim["make"].get(team, 0.0)
+    if lines:
+        games_html = "".join(lines)
+    elif make >= 99.5 or make < 0.5:
+        games_html = f'<p class="quiet">{esc(nick(v, team))}&rsquo;s playoff chance is {pct(make)}, so no {WATCH_WORD} game moves it.</p>'
+    else:
+        games_html = f'<p class="quiet">No {WATCH_WORD} game moves {esc(nick(v, team))}&rsquo;s chances by half a point or more.</p>'
+
+    rows = []
+    for g in team_games(v, team):
+        opp = g["away"] if team == g["home"] else g["home"]
+        where = "vs" if team == g["home"] else "at"
+        if g["completed"]:
+            mine, theirs = (g["home_score"], g["away_score"]) if team == g["home"] else (g["away_score"], g["home_score"])
+            res = result_letter(g, team, mine, theirs)
+            right = f'<span class="{"up" if res == "W" else ("down" if res == "L" else "")}">{res} {mine}&ndash;{theirs}</span>'
+        else:
+            wc = win_chance(v, g, team)
+            right = f'<span {heat(wc)} class="wc">{wc:.0f}%</span>' if wc is not None else ""
+        rows.append(f'<tr class="{"done" if g["completed"] else ""}"><td class="l">{esc(when_text(g))}</td><td class="l">{where} {logo(v, opp, 16)}{esc(nick(v, opp))}</td><td class="num">{right}</td></tr>')
+    sched = (f'<table class="mtsched"><thead><tr><th class="l">When</th><th class="l">Opponent</th><th>Result / win chance</th></tr></thead>'
+             f'<tbody>{"".join(rows)}</tbody></table>')
+    return f"""{head}{card}{game_html}
+<h3 class="lop-h">Root for</h3>
+<p class="note">{ROOT_NOTE} Green = the better result for {esc(nick(v, team))}. Faded rows could be random noise in the simulations.</p>
+<div class="mtlist">{games_html}</div>
+<h3 class="lop-h">Schedule</h3>
+<p class="note">Win chances for games left come from the same model as the odds (betting lines where posted).</p>
+{sched}{script}"""
+
+
+# ---------- Track Record ----------
+# Every game's last pregame win chance is logged, then graded once it's final.
+TRACK_BUCKETS = [(50, 60), (60, 70), (70, 80), (80, 90), (90, 101)]
+
+
+def log_picks(rows, path):
+    """rows: [{id, date, home, away, hn, an, p (pregame home chance or None), final ((hs, as) or None)}]."""
+    try:
+        log = load_json(path, {})
+        changed = False
+        for r in rows:
+            k = str(r["id"])
+            e = log.get(k)
+            if r["p"] is not None and r["final"] is None:
+                new = {"date": r["date"], "home": r["home"], "away": r["away"], "hn": r["hn"], "an": r["an"], "p": round(r["p"], 4)}
+                if e != new:
+                    log[k] = new
+                    changed = True
+            elif e is not None and r["final"] is not None and "hs" not in e:
+                e["hs"], e["as"] = r["final"]
+                changed = True
+        if changed:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(log), encoding="utf-8")
+    except Exception:
+        traceback.print_exc()
+
+
+def render_track(v, path, since_note):
+    log = load_json(path, {})
+    done = sorted((e for e in log.values() if "hs" in e and e["hs"] != e["as"]), key=lambda e: e["date"] or "")
+    pending = sum(1 for e in log.values() if "hs" not in e)
+    head = '<div class="title-row"><h2>Track Record</h2></div>'
+    note = (f'<p class="note">Every game&rsquo;s last pregame win chance from this model (betting lines where it uses them), '
+            f'graded once the game is final. {since_note} {pending} game{"s" if pending != 1 else ""} logged and waiting on a result.</p>')
+    if not done:
+        return head + note + '<p class="quiet">No graded games yet: check back after the next games go final.</p>'
+    fav_p = lambda e: max(e["p"], 1.0 - e["p"])
+    fav_won = lambda e: (e["hs"] > e["as"]) == (e["p"] >= 0.5)
+    n = len(done)
+    hits = sum(fav_won(e) for e in done)
+    exp = sum(fav_p(e) for e in done)
+    brier = sum((e["p"] - (1.0 if e["hs"] > e["as"] else 0.0)) ** 2 for e in done) / n
+    tiles = [("Games graded", str(n)), ("Favorite won", f"{hits}&ndash;{n - hits}"), ("Hit rate", f"{100.0 * hits / n:.0f}%"),
+             ("Expected", f"{100.0 * exp / n:.0f}%"), ("Brier score", f"{brier:.3f}")]
+    tiles_html = "".join(f'<div class="mttile"><div class="mtv">{val}</div><div class="mtl">{lab}</div></div>' for lab, val in tiles)
+    rows = []
+    for lo, hi in TRACK_BUCKETS:
+        b = [e for e in done if lo <= 100.0 * fav_p(e) < hi]
+        if not b:
+            rows.append(f'<tr><td class="l">{lo}&ndash;{min(hi, 100)}%</td><td class="num">0</td><td class="num">&ndash;</td><td class="num">&ndash;</td><td class="num">&ndash;</td></tr>')
+            continue
+        w = sum(fav_won(e) for e in b)
+        e_ = sum(fav_p(e) for e in b)
+        diff = 100.0 * (w - e_) / len(b)
+        rows.append(f'<tr><td class="l">{lo}&ndash;{min(hi, 100)}%</td><td class="num">{len(b)}</td><td class="num">{100.0 * e_ / len(b):.0f}%</td>'
+                    f'<td class="num"><b>{100.0 * w / len(b):.0f}%</b></td><td class="num {"up" if diff >= 0 else "down"}">{"+" if diff >= 0 else "&minus;"}{abs(diff):.0f}</td></tr>')
+    calib = ('<table class="mtsched"><thead><tr><th class="l">Favorite&rsquo;s chance</th><th>Games</th><th>Expected</th><th>Actual</th><th>Diff</th></tr></thead>'
+             f'<tbody>{"".join(rows)}</tbody></table>')
+    recent = []
+    for e in reversed(done[-30:]):
+        fav_home = e["p"] >= 0.5
+        fav = e["hn"] if fav_home else e["an"]
+        ok = fav_won(e)
+        recent.append(f'<tr><td class="l">{esc(track_day(e["date"]))}</td><td class="l">{esc(e["an"])} {e["as"]} at {esc(e["hn"])} {e["hs"]}</td>'
+                      f'<td class="l">{esc(fav)} {100.0 * fav_p(e):.0f}%</td><td class="num {"up" if ok else "down"}">{"&#10003;" if ok else "&#10007;"}</td></tr>')
+    recent_html = ('<table class="mtsched"><thead><tr><th class="l">Date</th><th class="l">Final</th><th class="l">Our favorite</th><th>Right?</th></tr></thead>'
+                   f'<tbody>{"".join(recent)}</tbody></table>')
+    return f"""{head}{note}<div class="mttiles">{tiles_html}</div>
+<h3 class="lop-h">Calibration</h3>
+<p class="note">Games grouped by how sure the model was. A well-calibrated model&rsquo;s 70% favorites win about 70% of the time, so Actual should track Expected; small groups bounce around. Brier score: 0 is perfect, 0.250 is a coin flip on every game.</p>
+{calib}
+<h3 class="lop-h">Latest results</h3>
+{recent_html}"""
+
+
+def track_day(d):
+    try:
+        return datetime.fromisoformat((d or "").replace("Z", "+00:00")).astimezone().strftime("%a %m/%d").replace(" 0", " ").replace("/0", "/")
+    except Exception:
+        return d or ""
+
+PICKS_FILE = ROOT / "data" / "picks.json"
+
+
+def pick_rows(v):
+    return [{"id": g["id"], "date": g["date"], "home": g["home"], "away": g["away"], "hn": nick(v, g["home"]), "an": nick(v, g["away"]),
+             "p": v["p"].get(g["id"]) if g["state"] == "pre" and not g["completed"] else None,
+             "final": (g["home_score"], g["away_score"]) if g["completed"] else None} for g in v["games"]]
+
+
+def render_trackrecord(v):
+    return render_track(v, PICKS_FILE, "Logging began Dec 5, 2026.")
+
 
 def render_power(v):
     sim, fpi, parts = v["sim"], v["fpi"], v["parts"]
@@ -597,6 +1034,25 @@ td.rk { font-weight:800; width:28px; }
 .logo { width:20px; height:20px; object-fit:contain; flex:none; display:inline-block; }
 .cf { color:var(--muted); font-weight:400; font-size:12px; }
 tr.in-field td { background:rgba(245,197,66,.10); }
+.mv { font-size:11px; font-weight:800; white-space:nowrap; } .mv.up { color:#16a34a; } .mv.down { color:#dc2626; }
+.szn { font-size:10.5px; color:var(--muted); white-space:nowrap; font-weight:600; } .zero { color:var(--muted); opacity:.5; }
+td.chg { text-align:center; padding-left:2px; padding-right:2px; }
+.mtsel { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:13.5px; width:240px; max-width:100%; }
+.mtsel:focus { outline:none; border-color:var(--accent); }
+.mthead { display:flex; align-items:center; gap:12px; margin:10px 0; } .mtname { font-size:20px; font-weight:800; display:flex; align-items:center; }
+.trec { font-size:12px; font-weight:600; color:var(--muted); }
+.mttiles { display:grid; grid-template-columns:repeat(7,1fr); gap:10px; margin:0 0 12px; } @media (max-width:900px) { .mttiles { grid-template-columns:repeat(3,1fr); } }
+.mttile { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:8px 10px; } .mtv { font-size:20px; font-weight:800; } .mtl { color:var(--muted); font-size:11.5px; text-transform:uppercase; letter-spacing:.04em; }
+.mtgame { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:8px 12px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:14px; }
+.mtlist { display:flex; flex-direction:column; gap:8px; }
+.mtrow { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:8px 12px; display:grid; grid-template-columns:minmax(0,1.6fr) 150px minmax(0,1.6fr); gap:10px; align-items:center; font-size:13px; }
+.mtrow.own { border-left:4px solid var(--accent); } .mtrow.live-row { border-color:#16a34a; } .mtrow.noise { opacity:.6; }
+.mtm, .mtroot { display:flex; align-items:center; gap:4px; flex-wrap:wrap; } .mtouts { display:flex; flex-direction:column; gap:2px; font-variant-numeric:tabular-nums; }
+.mto .up { color:#16a34a; font-weight:700; } .mto .down { color:#dc2626; } .quiet { color:var(--muted); }
+.mtsched { border-collapse:collapse; font-size:13px; min-width:420px; } .mtsched td, .mtsched th { padding:4px 10px; border-bottom:1px solid var(--border); }
+.mtsched th { color:var(--muted); font-size:11.5px; text-transform:uppercase; } .mtsched .l { text-align:left; } .mtsched tr.done td { color:var(--muted); }
+.mtsched .wc { padding:1px 6px; border-radius:4px; }
+.mtsched td .logo { vertical-align:middle; margin:0 4px; }
 .up { color:#16a34a; font-weight:700; } .down { color:#dc2626; font-weight:700; }
 td.espn { color:var(--muted); }
 .two { display:grid; grid-template-columns:1fr; gap:18px; } .conf-h { margin-top:14px; font-size:14px; color:var(--text); }
@@ -625,7 +1081,8 @@ td.espn { color:var(--muted); }
 .delta.noise { opacity:.38; }
 .delta.kicked { grid-template-columns:18px 1fr 80px 96px 96px; } .delta.kicked .now { white-space:nowrap; } .khead { font-size:11px; color:var(--muted); padding:0 0 2px 24px; }
 .delta .kick, .fmove .kick { color:var(--muted); font-size:12px; text-align:right; }
-.fmove { display:grid; grid-template-columns:18px 1fr 44px 14px 44px 36px; align-items:center; gap:6px; font-size:13px; padding:2px 0; }
+.fmove.noise { opacity:.38; }
+.fmove { display:grid; grid-template-columns:18px 1fr 44px 14px 44px 36px 64px; align-items:center; gap:6px; font-size:13px; padding:2px 0; }
 .fmove .now { text-align:right; font-weight:600; } .fmove .arr { color:var(--muted); text-align:center; } .fmove .up, .fmove .down { text-align:right; }
 .delta .out { font-size:12px; text-align:right; font-variant-numeric:tabular-nums; }
 .quiet { color:var(--muted); font-size:12.5px; font-style:italic; }
@@ -648,6 +1105,11 @@ table.power { max-width:1000px; }
 .seg { display:inline-flex; border:1px solid var(--border); border-radius:8px; overflow:hidden; }
 .seg a { padding:5px 12px; font-size:13px; font-weight:600; color:var(--muted); text-decoration:none; }
 .seg a.on { background:var(--accent); color:#000; }
+.tsearch { display:flex; align-items:center; gap:8px; flex:1; justify-content:flex-end; }
+.tsearch input { background:var(--panel); color:var(--text); border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:13.5px; width:240px; max-width:100%; }
+.tsearch input:focus { outline:none; border-color:var(--accent); }
+.tsmsg { color:var(--muted); font-size:12px; white-space:nowrap; } .tsnone { margin:6px 0 12px; }
+.gcard.found { border-color:var(--accent); box-shadow:0 0 0 1px var(--accent); }
 .divgrid { display:grid; grid-template-columns:minmax(0,1150px); gap:6px 30px; } @media (min-width:1900px) { .divgrid { grid-template-columns:1fr 1fr; grid-template-rows:repeat(4,auto); grid-auto-flow:column; } }
 .dpanel .conf-h { margin-top:14px; }
 table.stand { table-layout:fixed; } table.stand th:first-child { width:4%; } table.stand th:nth-child(2) { width:18%; }
@@ -678,8 +1140,13 @@ document.getElementById('theme-toggle').addEventListener('click', function() {{
   applyTheme((document.documentElement.getAttribute('data-theme') || 'light') === 'dark' ? 'light' : 'dark'); }});
 var saved = null; try {{ saved = localStorage.getItem('nflPredTheme'); }} catch (e) {{}}
 applyTheme(saved || 'dark');
-(function() {{ var r = {refresh}; var el = document.getElementById('countdown');
-  setInterval(function() {{ r = Math.max(0, r - 1); el.textContent = r + 's'; if (r === 0) location.reload(); }}, 1000); }})();
+(function() {{ var R = {refresh}; var el = document.getElementById('countdown'); var K = 'refreshAt';
+  // one refresh time per app, kept in the browser, so changing tabs doesn't restart the count
+  var at = 0; try {{ at = +localStorage.getItem(K) || 0; }} catch (e) {{}}
+  var now = Date.now(); if (at <= now || at > now + R * 1000) {{ at = now + R * 1000; try {{ localStorage.setItem(K, at); }} catch (e) {{}} }}
+  function tick() {{ var s = Math.max(0, Math.ceil((at - Date.now()) / 1000)); if (el) el.textContent = s + 's';
+    if (s === 0) {{ try {{ localStorage.setItem(K, Date.now() + R * 1000); }} catch (e) {{}} location.reload(); }} }}
+  tick(); setInterval(tick, 1000); }})();
 </script></body></html>"""
 
 
@@ -697,18 +1164,22 @@ def render_page(active, fn, **kw):
                        **{f"a_{k}": ("active" if active == k else "") for k in ("stand", "odds", "week", "bracket", "power")})
 
 
-ROUTES = {"/": ("stand", render_standings), "/power": ("power", render_power), "/bracket": ("bracket", render_bracket),
+ROUTES = {"/track": ("track", render_trackrecord), "/myteam": ("myteam", render_myteam), "/": ("stand", render_standings), "/power": ("power", render_power), "/bracket": ("bracket", render_bracket),
           "/odds": ("odds", render_odds), "/week": ("week", render_week)}
 
 
 def ratings_json():
     """Read-only for other local apps (Best Bets): blended Sagarin + FPI +
     results ratings in points, home edge, game SD, and team info for matching."""
-    v, updated, _, _ = state.snapshot()
+    v, updated, error, checked = state.snapshot()
     if v is None:
         return {"ready": False}
+    sim, teams = v["sim"], v.get("teams", {})
     return {"ready": True, "updated": updated.isoformat() if updated else None, "ratings": v["ratings"],
-            "home": v["home"], "sd": S.MARGIN_SD, "teams": v.get("teams", {})}
+            "home": v["home"], "sd": S.MARGIN_SD, "teams": teams,
+            "checked": checked.isoformat() if checked else None, "error": error,
+            "odds": {teams[t]["abbr"]: [round(sim["make"][t], 2), round(sim["div"][t], 2), round(sim["top"][t], 2)]
+                     for t in teams if t in sim["make"]}}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -727,6 +1198,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             return
         kw = {}
+        if url.path == "/myteam":
+            kw["team"] = (parse_qs(url.query).get("team") or [None])[0]
+        if url.path == "/week":
+            kw["sort"] = "time" if parse_qs(url.query).get("sort") == ["time"] else "importance"
         if url.path == "/":
             kw["mode"] = "projected" if parse_qs(url.query).get("mode") == ["projected"] else "today"
         try:

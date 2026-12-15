@@ -16,8 +16,7 @@ from datetime import datetime, timezone
 from itertools import combinations, permutations, product
 
 SITE_API = "https://site.api.espn.com/apis/site/v2/sports/football/nfl"
-# ESPN 403s browser-like and custom User-Agents; a curl one is served
-# (same workaround nfl-spreads-web uses).
+# ESPN 403s browser-like and custom User-Agents; a curl one is served.
 USER_AGENT = "curl/8.21.0"
 SEASON_WEEKS = 18
 PLAYOFF_SEEDS = 7
