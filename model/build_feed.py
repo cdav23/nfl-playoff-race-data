@@ -114,6 +114,11 @@ def load(name, folder, mod):
     return m
 
 
+def unpack_mask(v):
+    """Success masks are saved as hex (big ones pass Python's int-to-text digit limit)."""
+    return int(v, 16) if isinstance(v, str) else v
+
+
 def load_scenarios(PW):
     s = read_json(STATE / "scenarios.json", None)
     if not s:
@@ -122,7 +127,7 @@ def load_scenarios(PW):
     for x, targets in s["per_team"].items():
         per_team[x] = {}
         for target, sc in targets.items():
-            per_team[x][target] = {"games": sc["games"], "success": sc["success"],
+            per_team[x][target] = {"games": sc["games"], "success": unpack_mask(sc["success"]),
                                    "cases": [{int(i): frozenset(c) for i, c in case.items()} for case in sc["cases"]]}
     items = []
     for x in s["order"]:
@@ -135,7 +140,7 @@ def save_scenarios(PW):
     m = PW._scenario_memory
     if m["key"] is None:
         return
-    per_team = {x: {t: {"games": sc["games"], "success": sc["success"],
+    per_team = {x: {t: {"games": sc["games"], "success": format(sc["success"], "x"),
                         "cases": [{str(i): sorted(c) for i, c in case.items()} for case in sc["cases"]]}
                     for t, sc in targets.items()} for x, targets in m["per_team"].items()}
     write_json(STATE / "scenarios.json", {"key": list(m["key"]), "order": m["order"], "per_team": per_team,
