@@ -839,6 +839,61 @@ def can_lose_division(state, x):
     return any(s.max_pts(r) >= m and feasible_floors(s.remaining, s.points, {r: m}) for r in rivals)
 
 
+EXACT_DIVISION_MAX = 3 ** 9
+
+
+def exact_division(teams, games, state, x):
+    """Settle x's division title through the real tiebreakers when win totals
+    alone leave it open: every result of the open games of x and the rivals
+    who could still catch it is tried, and the group is ranked with the
+    division procedure. Returns (clinched, eliminated) or None if the space
+    is too large. Call it only when win totals leave both open. Steps that
+    depend on games not enumerated (strength of victory, points) count as
+    able to go either way, so a claim is never false."""
+    lo = state.fix_team(x, 0).points[x]
+    div = teams[x]["div"]
+    # rivals who can't reach x's floor finish behind it in every result set
+    group = [x] + [t for t in teams if teams[t]["div"] == div and t != x and state.max_pts(t) >= lo]
+    real = {g["id"]: g["outcome"] for g in games if g["outcome"] is not None}
+    open_games = [g for g in games if g["outcome"] is None and (g["home"] in group or g["away"] in group)]
+    if 3 ** len(open_games) > EXACT_DIVISION_MAX:
+        return None
+    base = Records(teams, [g for g in games if g["id"] in real], real, {})
+    first = last = False
+    for combo in product("HAT", repeat=len(open_games)):
+        outcomes = {g["id"]: oc for g, oc in zip(open_games, combo)}
+        recs = Records(teams, open_games, outcomes, {}, base=base)
+        tb = Tiebreaker(recs, full_info=False)
+        pos, _, _ = rank_teams(tb, group, tb.division_best)
+        if 0 in pos[x]:
+            first = True
+        if pos[x] != {0}:
+            last = True
+        if first and last:
+            break
+    return (not last, not first)
+
+
+def settle_divisions(teams, games, state, statuses):
+    """Apply exact_division wherever win totals leave a division title open,
+    and carry the result into the seed range."""
+    for x, st in statuses.items():
+        if st["clinched_division"] or st["eliminated_division"]:
+            continue
+        res = exact_division(teams, games, state, x)
+        if res is None:
+            continue
+        st["clinched_division"], st["eliminated_division"] = res
+        if st["clinched_division"]:
+            st["seeds"] = [sd for sd in st["seeds"] if sd <= DIVISION_SEEDS]
+            st["can_miss"] = False
+            st["clinched_playoffs"] = True
+            st["eliminated"] = False
+        elif st["eliminated_division"]:
+            st["seeds"] = [sd for sd in st["seeds"] if sd > DIVISION_SEEDS]
+            st["eliminated"] = not st["seeds"]
+
+
 def team_status(state, x):
     """Proven facts and possible seeds for x from win totals alone."""
     le = {k: can_finish_at_or_above(state, x, k) for k in range(1, PLAYOFF_SEEDS + 1)}

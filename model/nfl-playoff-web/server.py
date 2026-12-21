@@ -275,6 +275,7 @@ def build_data(teams, games, season, week):
 
     state = E.build_state(teams, games)
     statuses = {t: E.team_status(state, t) for t in teams}
+    E.settle_divisions(teams, games, state, statuses)
     exact_used = {}
     tables = {}
     for conf in E.CONFERENCES:

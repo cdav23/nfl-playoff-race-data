@@ -200,12 +200,13 @@ def build():
             "seeds": {k: round(p, 2) for k, p in sim["seeds"][t].items()},
             "pos": v["pos"].get(t), "cr": v["conf_rank"].get(t), "marks": pw["rows"][t]["marks"]}
 
-    # division still winnable: proven from win totals, or from the exact table when it was used
+    # division still winnable: proven from win totals, and no division seed left in the
+    # dashboard's seed range (which carries the tiebreak-aware division check and the exact table)
     E = PW.E
     st = E.build_state(PW.store.teams, PW.store.games())
     for t in teams:
         out_div = not E.can_win_division(st, t)
-        if pw["exact_used"].get(teams[t]["conf"]) and not any(sd <= E.DIVISION_SEEDS for sd in pw["rows"][t]["seeds"]):
+        if not any(sd <= E.DIVISION_SEEDS for sd in pw["rows"][t]["seeds"]):
             out_div = True
         out["teams"][ab[t]]["div_alive"] = not out_div
 
