@@ -695,8 +695,9 @@ class State:
         return divs
 
 
-def can_finish_at_or_above(state, x, k):
-    """Possible for x to finish seed <= k (k in 1..7)?"""
+def can_finish_at_or_above(state, x, k, div_route=True):
+    """Possible for x to finish seed <= k (k in 1..7)? div_route=False when
+    x is already proven out of its division race."""
     s = state.fix_team(x, 2)
     m = s.points[x]
     conf = s.teams[x]["conf"]
@@ -708,7 +709,7 @@ def can_finish_at_or_above(state, x, k):
     # Division-winner route: own division held to <= m, plus enough other
     # divisions held under x so at most k-1 division winners rank ahead.
     must_cap = max(0, DIVISION_SEEDS - min(k, DIVISION_SEEDS))
-    for capped_divs in combinations(others, must_cap):
+    for capped_divs in (combinations(others, must_cap) if div_route else ()):
         caps = {t: m for t in rivals}
         for d in capped_divs:
             for t in divs[d]:
@@ -890,8 +891,119 @@ def settle_divisions(teams, games, state, statuses):
             st["clinched_playoffs"] = True
             st["eliminated"] = False
         elif st["eliminated_division"]:
-            st["seeds"] = [sd for sd in st["seeds"] if sd > DIVISION_SEEDS]
+            st["seeds"] = [sd for sd in st["seeds"]
+                           if sd > DIVISION_SEEDS and can_finish_at_or_above(state, x, sd, div_route=False)]
             st["eliminated"] = not st["seeds"]
+            st["can_miss"] = st["can_miss"] or st["eliminated"]
+
+
+EXACT_PLAYOFF_BUDGET = 3_000     # nodes per search
+EXACT_PLAYOFF_SECONDS = 10       # per update; teams not reached keep the win-total answer
+
+
+def exact_playoff(teams, games, state, x, clinch, div_out=False, budget=EXACT_PLAYOFF_BUDGET):
+    """Settle a playoff berth (clinch=True) or an elimination (clinch=False)
+    through the real tiebreakers when win totals alone leave it open.
+
+    x is held to its worst case (loses out) for a clinch, its best case (wins
+    out) for an elimination, which fixes its final total m. Teams that can't
+    end level with m sit above or below x in every result set, so only the
+    open games of teams that can finish exactly at m are branched on; a
+    branch is dropped as soon as win totals settle it, and a fully branched
+    result set is seeded with the real procedure (the remaining games, all
+    between teams that can't tie x, are filled in either way: they can't
+    change who ranks ahead of x). Returns True when proven (clinched, or
+    eliminated), False when not, None when the search ran past `budget`
+    nodes. div_out: x is proven out of its division race. Strength of
+    victory and the points steps count as able to go either way, so a claim
+    is never false."""
+    conf = teams[x]["conf"]
+    x_wins = not clinch
+    fixed = {}
+    for g in games:
+        if g["outcome"] is None and x in (g["home"], g["away"]):
+            fixed[g["id"]] = "H" if (g["home"] == x) == x_wins else "A"
+    s0 = build_state(teams, games, fixed)
+    m = s0.points[x]
+    tied = {t for t in teams if teams[t]["conf"] == conf and t != x and s0.points[t] <= m <= s0.max_pts(t)}
+    branch = [g for g in games if g["outcome"] is None and g["id"] not in fixed
+              and (g["home"] in tied or g["away"] in tied)]
+    real = {g["id"]: g["outcome"] for g in games if g["outcome"] is not None}
+    base = Records(teams, [g for g in games if g["id"] in real], real, {})
+    rest = [g for g in games if g["outcome"] is None]
+    conf_teams = {t: teams[t] for t in teams if teams[t]["conf"] == conf}
+    nodes = 0
+    div_route = not div_out
+
+    def found(assigned):
+        """True if this partial result set settles the question against the
+        claim (x makes it, for an elimination; x misses, for a clinch)."""
+        nonlocal nodes
+        nodes += 1
+        if nodes > budget:
+            raise OverflowError
+        st = build_state(teams, games, {**fixed, **assigned})
+        if clinch:
+            if not can_finish_below(st, x, PLAYOFF_SEEDS):
+                return False
+            if not can_finish_at_or_above(st, x, PLAYOFF_SEEDS, div_route):
+                return True
+        else:
+            if not can_finish_at_or_above(st, x, PLAYOFF_SEEDS, div_route):
+                return False
+            if not can_finish_below(st, x, PLAYOFF_SEEDS):
+                return True
+        i = len(assigned)
+        if i == len(branch):
+            outcomes = {g["id"]: "H" for g in rest}
+            outcomes.update(fixed)
+            outcomes.update(assigned)
+            recs = Records(teams, rest, outcomes, {}, base=base)
+            seeds = _seed_subset(Tiebreaker(recs, full_info=False), conf_teams)[x]
+            return any(sd > PLAYOFF_SEEDS for sd in seeds) if clinch else any(sd <= PLAYOFF_SEEDS for sd in seeds)
+        g = branch[i]
+        return any(found({**assigned, g["id"]: oc}) for oc in OUTCOMES_ORDER)
+
+    try:
+        return not found({})
+    except OverflowError:
+        return None
+
+
+_PLAYOFF_CACHE = {}
+
+
+def settle_playoffs(teams, games, state, statuses):
+    """Apply exact_playoff wherever win totals leave a berth or an
+    elimination open, and carry the result into the seed range. Results are
+    kept until a game result changes; searches stop after
+    EXACT_PLAYOFF_SECONDS per update and pick up on the next one."""
+    import time
+    stop = time.monotonic() + EXACT_PLAYOFF_SECONDS
+    sig = tuple(sorted((g["id"], g["outcome"]) for g in games))
+    if _PLAYOFF_CACHE.get("sig") != sig:
+        _PLAYOFF_CACHE.clear()
+        _PLAYOFF_CACHE["sig"] = sig
+
+    def solve(x, clinch, div_out):
+        key = (x, clinch, div_out)
+        if key not in _PLAYOFF_CACHE:
+            if time.monotonic() > stop:
+                return None
+            _PLAYOFF_CACHE[key] = exact_playoff(teams, games, state, x, clinch=clinch, div_out=div_out)
+        return _PLAYOFF_CACHE[key]
+
+    for x, st in statuses.items():
+        if st["eliminated"] or st["clinched_playoffs"]:
+            continue
+        if solve(x, False, st["eliminated_division"]):
+            st["eliminated"] = True
+            st["eliminated_division"] = True
+            st["seeds"] = []
+            st["can_miss"] = True
+        elif solve(x, True, st["eliminated_division"]):
+            st["clinched_playoffs"] = True
+            st["can_miss"] = False
 
 
 def team_status(state, x):
