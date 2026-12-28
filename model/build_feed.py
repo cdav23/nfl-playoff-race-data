@@ -54,7 +54,7 @@ def fetch(url):
 
 def input_key():
     """Fingerprint of the ratings inputs that change between games (FPI, Sagarin,
-    this week's spreads), the same ones the web app rebuilds on. None if a source
+    spreads for this week and every week left), the same ones the web app rebuilds on. None if a source
     is down, so an outage never forces a build without it."""
     try:
         NP = load("np_gate", "nfl-predictor", "server.py")
@@ -63,7 +63,8 @@ def input_key():
         teams = D.fetch_teams()
         sag, sag_home, _ = D.fetch_sagarin(teams)
         data = {"fpi": D.fetch_fpi(season), "sagarin": sag, "sag_home": sag_home,
-                "spreads": sorted((str(g["id"]), g.get("spread")) for g in D.fetch_week(season, week))}
+                "spreads": sorted((str(g["id"]), g.get("spread"))
+                                  for w in range(week, NE.SEASON_WEEKS + 1) for g in D.fetch_week(season, w))}
     except Exception as e:
         print("input check skipped:", e)
         return None
@@ -299,9 +300,11 @@ def main():
         write_json(STATE / "gate.json", g, indent=1)
         print("BUILD=0")
         return
-    t0 = time.time()
+    t0, started = time.time(), time.localtime()
     build()
-    g["last_full"] = time.strftime("%Y-%m-%d")
+    # only a build started after the morning hour counts as the morning build
+    if started.tm_hour >= MORNING_HOUR:
+        g["last_full"] = time.strftime("%Y-%m-%d", started)
     write_json(STATE / "gate.json", g, indent=1)
     print(f"built in {time.time() - t0:.0f} s")
     print("BUILD=1")
